@@ -1,11 +1,17 @@
-"""OpenMycelium - Logic Skeleton Immune System
+"""Backwards-compatible re-export shim for ``open_mycelium``."""
 
-A Python library for cryptographic sealing and verification of reasoning chains
-in stigmergic (file-based) coordination systems.
-"""
-
-from .seal import Ed25519Keypair, seal_node, canonicalize
-from .verify import Ed25519PublicKey, verify_node_signature, verify_chain, verify_chain_complete
-
-__version__ = "1.0.0"
-__all__ = ["Ed25519Keypair", "seal_node", "canonicalize", "Ed25519PublicKey", "verify_node_signature", "verify_chain", "verify_chain_complete"]
+from open_mycelium import (
+    ENV_PASSWORD_VAR,
+    LEGACY_ENV_PASSWORD_VAR,
+    Ed25519Keypair,
+    Ed25519PublicKey,
+    __all__,
+    __version__,
+    canonicalize,
+    parse_timestamp,
+    seal_node,
+    verify_chain,
+    verify_chain_complete,
+    verify_node_signature,
+    verify_timestamp,
+)

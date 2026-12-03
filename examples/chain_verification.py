@@ -95,7 +95,7 @@ def main():
     for message in messages:
         print(message)
     
-    if is_valid:
+    if all_valid:
         print("\n✅ **ALL CHECKS PASSED**")
         print("   - All nodes have valid signatures")
         print("   - All nodes have valid hashes")

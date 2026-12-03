@@ -322,3 +322,139 @@ class TestVerifyTimestamp:
         """An invalid timestamp format is rejected."""
         is_valid, msg = verify_timestamp({"timestamp": "not-a-date"})
         assert not is_valid
+
+    def test_max_age_hours_enforced_and_archival_none(self, three_node_chain, tmp_keys):
+        """verify_chain_complete forwards max_age_hours and supports archival None."""
+        from datetime import datetime, timedelta, timezone
+
+        pub = Ed25519PublicKey.load(tmp_keys["public_path"])
+        future_now = datetime.now(timezone.utc) + timedelta(days=10)
+
+        # Exceeds 24h limit -> rejected
+        is_valid, msgs = verify_chain_complete(
+            three_node_chain, pub, max_age_hours=24, now=future_now
+        )
+        assert not is_valid
+        assert any("exceeds 24h limit" in m for m in msgs)
+
+        # Archival mode (max_age_hours=None) -> stays valid forever
+        is_valid_arch, _ = verify_chain_complete(
+            three_node_chain, pub, max_age_hours=None, now=future_now
+        )
+        assert is_valid_arch
+
+    def test_clock_skew_tolerance(self, genesis_node):
+        """Small clock skew is tolerated; large future offset is rejected."""
+        from datetime import datetime, timedelta, timezone
+
+        # Node appears 15s in the future relative to ref_now -> tolerated (default 60s)
+        slightly_behind = datetime.now(timezone.utc) - timedelta(seconds=15)
+        ok, _ = verify_timestamp(genesis_node, now=slightly_behind)
+        assert ok
+
+        # Node appears 5 minutes in the future -> rejected
+        far_behind = datetime.now(timezone.utc) - timedelta(minutes=5)
+        ok_far, msg = verify_timestamp(genesis_node, now=far_behind)
+        assert not ok_far
+        assert "future" in msg.lower()
+
+    def test_non_monotonic_chain_rejected(self, tmp_keys):
+        """A backdated child node fails monotonicity verification."""
+        from datetime import datetime, timedelta, timezone
+
+        kp = tmp_keys["keypair"]
+        t1 = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t0 = (datetime.now(timezone.utc) - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def make_node(content, parent, ts):
+            n = {"content": content, "parent_hash": parent, "timestamp": ts}
+            h = hashlib.sha256(canonicalize(n)).hexdigest()
+            n["hash"] = h
+            n["signature"] = kp.private_key.sign(canonicalize({"hash": h})).hex()
+            return n
+
+        n0 = make_node({"step": 0}, "genesis", t0)
+        n1 = make_node({"step": 1}, n0["hash"], t1)  # earlier than n0!
+
+        pub = Ed25519PublicKey(kp.public_key)
+        is_valid, msgs = verify_chain_complete([n0, n1], pub)
+        assert not is_valid
+        assert any("non-monotonic" in m.lower() for m in msgs)
+
+
+# ── Hardening & Multi-Agent Support ───────────────────────────────────
+
+
+class TestHardeningAndMultiAgent:
+
+    def test_canonicalize_rejects_nan_and_inf(self):
+        """Non-standard JSON floats (NaN, Inf) are rejected."""
+        with pytest.raises(ValueError):
+            canonicalize({"x": float("nan")})
+        with pytest.raises(ValueError):
+            canonicalize({"x": float("inf")})
+
+    def test_private_key_permissions_0600(self, tmp_path):
+        """Saved private key has 0o600 owner-only permissions on POSIX."""
+        kp = Ed25519Keypair.generate()
+        priv = tmp_path / "strict_priv.key"
+        kp.save_private(priv, password="pw")
+        mode = os.stat(priv).st_mode & 0o777
+        assert mode == 0o600
+
+    def test_correct_env_var_name(self, tmp_path, monkeypatch):
+        """Primary env var OPENMYCELIUM_KEY_PASSWORD works cleanly."""
+        kp = Ed25519Keypair.generate()
+        priv = tmp_path / "priv.key"
+        kp.save_private(priv, password="fixed_spelling_pw")
+        monkeypatch.delenv("OPENMYELIUM_KEY_PASSWORD", raising=False)
+        monkeypatch.setenv("OPENMYCELIUM_KEY_PASSWORD", "fixed_spelling_pw")
+        loaded = Ed25519Keypair.load_private(priv)
+        assert loaded.fingerprint == kp.fingerprint
+
+    def test_seal_with_preloaded_keypair(self):
+        """seal_node accepts an in-memory keypair without touching disk."""
+        kp = Ed25519Keypair.generate()
+        node = seal_node({"step": "fast"}, "genesis", keypair=kp)
+        ok, msg = verify_node_signature(node, kp.public_key)
+        assert ok, msg
+
+    def test_malformed_nodes_do_not_raise(self, tmp_keys):
+        """Missing fields or bad hex return (False, msg) instead of KeyError/ValueError."""
+        pub = Ed25519PublicKey.load(tmp_keys["public_path"])
+        for bad in ({}, {"content": {}}, {"content": {}, "parent_hash": "genesis", "timestamp": "2026-01-01T00:00:00Z", "hash": "0" * 64, "signature": "not-hex!"}):
+            ok, msg = verify_node_signature(bad, pub)
+            assert not ok
+            assert isinstance(msg, str) and msg
+
+    def test_multi_agent_chain_and_untrusted_signer_rejection(self):
+        """Multiple agents can cooperatively sign one chain; unknown signers fail."""
+        from open_mycelium import Ed25519Keypair as PkgKeypair
+        from open_mycelium import seal_node as pkg_seal
+        from open_mycelium import verify_chain_complete as pkg_verify
+
+        kp_a = PkgKeypair.generate()
+        kp_b = PkgKeypair.generate()
+        kp_rogue = PkgKeypair.generate()
+
+        n0 = pkg_seal({"step": "plan"}, "genesis", keypair=kp_a, signer_id="agent-m1")
+        n1 = pkg_seal({"step": "review"}, n0["hash"], keypair=kp_b, signer_id="agent-m2")
+        n2 = pkg_seal({"step": "commit"}, n1["hash"], keypair=kp_a, signer_id="agent-m1")
+
+        trusted = {
+            "agent-m1": Ed25519PublicKey(kp_a.public_key),
+            "agent-m2": Ed25519PublicKey(kp_b.public_key),
+        }
+        ok, msgs = pkg_verify([n0, n1, n2], trusted)
+        assert ok, msgs
+
+        # Forged node claiming agent-m2 but signed by rogue key fails
+        n_forged = pkg_seal({"step": "inject"}, n2["hash"], keypair=kp_rogue, signer_id="agent-m2")
+        ok_forged, _ = pkg_verify([n0, n1, n2, n_forged], trusted)
+        assert not ok_forged
+
+        # Unknown signer_id fails
+        n_unknown = pkg_seal({"step": "inject"}, n2["hash"], keypair=kp_rogue, signer_id="agent-rogue")
+        ok_unknown, msgs_u = pkg_verify([n0, n1, n2, n_unknown], trusted)
+        assert not ok_unknown
+        assert any("untrusted signer_id" in m.lower() for m in msgs_u)
